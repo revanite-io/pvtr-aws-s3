@@ -63,22 +63,23 @@ func TestLoadWithOptions_LocationError(t *testing.T) {
 	}
 }
 
-func TestLoadWithOptions_EmptyLocationIsUsEast1(t *testing.T) {
-	opts := []Option{
-		WithS3Client(&mockS3Client{
-			locationResp: &s3.GetBucketLocationOutput{
-				LocationConstraint: "",
-			},
-		}),
-		WithCloudTrailClient(&mockCloudTrailClient{}),
-	}
-	result, err := LoadWithOptions(testConfig("my-bucket"), opts...)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	payload := result.(Payload)
-	if payload.Region != "us-east-1" {
-		t.Errorf("Region = %q, want %q", payload.Region, "us-east-1")
+func TestLoadWithOptions_Region(t *testing.T) {
+	for location, want := range map[s3types.BucketLocationConstraint]string{
+		"":          "us-east-1",
+		"EU":        "eu-west-1",
+		"eu-west-3": "eu-west-3",
+	} {
+		opts := []Option{
+			WithS3Client(&mockS3Client{locationResp: &s3.GetBucketLocationOutput{LocationConstraint: location}}),
+			WithCloudTrailClient(&mockCloudTrailClient{}),
+		}
+		result, err := LoadWithOptions(testConfig("my-bucket"), opts...)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := result.(Payload).Region; got != want {
+			t.Errorf("location %q: Region = %q, want %q", location, got, want)
+		}
 	}
 }
 
@@ -339,6 +340,7 @@ func TestLoadWithOptions_BucketPolicySSLAndKMS(t *testing.T) {
 				"Effect": "Deny",
 				"Principal": "*",
 				"Action": "s3:*",
+				"Resource": ["arn:aws:s3:::my-bucket", "arn:aws:s3:::my-bucket/*"],
 				"Condition": {
 					"Bool": {"aws:SecureTransport": "false"}
 				}
@@ -376,23 +378,6 @@ func TestLoadWithOptions_BucketPolicySSLAndKMS(t *testing.T) {
 	}
 	if !payload.BucketPolicy.HasKMSKeyRestriction {
 		t.Error("HasKMSKeyRestriction should be true")
-	}
-}
-
-func TestLoadWithOptions_BucketPolicyNoPolicy(t *testing.T) {
-	opts := []Option{
-		WithS3Client(&mockS3Client{
-			policyErr: errors.New("NoSuchBucketPolicy"),
-		}),
-		WithCloudTrailClient(&mockCloudTrailClient{}),
-	}
-	result, err := LoadWithOptions(testConfig("my-bucket"), opts...)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	payload := result.(Payload)
-	if payload.BucketPolicy != nil {
-		t.Error("expected nil BucketPolicy when no policy exists")
 	}
 }
 
@@ -434,14 +419,14 @@ func TestLoadWithOptions_BucketPolicyAllowOnly(t *testing.T) {
 // --- fetchCloudTrail ---
 
 func TestLoadWithOptions_CloudTrailClassicSelector(t *testing.T) {
-	trailARN := "arn:aws:cloudtrail:us-east-1:123456789012:trail/my-trail"
+	trailARN := "arn:aws:cloudtrail:us-east-2:123456789012:trail/my-trail"
 	s3Type := "AWS::S3::Object"
 	opts := []Option{
 		WithS3Client(&mockS3Client{}),
 		WithCloudTrailClient(&mockCloudTrailClient{
 			describeResp: &cloudtrailOutput{
 				TrailList: []cloudtrailtypes.Trail{
-					{TrailARN: &trailARN},
+					{TrailARN: &trailARN, HomeRegion: ptr("us-east-2")},
 				},
 			},
 			selectorsResp: &selectorsOutput{
@@ -467,11 +452,8 @@ func TestLoadWithOptions_CloudTrailClassicSelector(t *testing.T) {
 	if payload.CloudTrail == nil {
 		t.Fatal("CloudTrail is nil")
 	}
-	if !payload.CloudTrail.DeletionsLogged {
-		t.Error("DeletionsLogged should be true")
-	}
-	if payload.CloudTrail.TrailARN == nil || *payload.CloudTrail.TrailARN != trailARN {
-		t.Errorf("TrailARN = %v, want %s", payload.CloudTrail.TrailARN, trailARN)
+	if payload.CloudTrail.DeletionsTrail != trailARN {
+		t.Errorf("DeletionsTrail = %q, want %s", payload.CloudTrail.DeletionsTrail, trailARN)
 	}
 }
 
@@ -485,20 +467,20 @@ func TestLoadWithOptions_CloudTrailNoTrails(t *testing.T) {
 	if payload.CloudTrail == nil {
 		t.Fatal("CloudTrail is nil")
 	}
-	if payload.CloudTrail.DeletionsLogged {
-		t.Error("DeletionsLogged should be false when no trails exist")
+	if payload.CloudTrail.DeletionsTrail != "" {
+		t.Error("DeletionsTrail should be empty when no trails exist")
 	}
 }
 
 func TestLoadWithOptions_CloudTrailAdvancedSelector(t *testing.T) {
-	trailARN := "arn:aws:cloudtrail:us-east-1:123456789012:trail/advanced-trail"
+	trailARN := "arn:aws:cloudtrail:us-east-2:123456789012:trail/advanced-trail"
 	resourceTypeField := "resources.type"
 	opts := []Option{
 		WithS3Client(&mockS3Client{}),
 		WithCloudTrailClient(&mockCloudTrailClient{
 			describeResp: &cloudtrailOutput{
 				TrailList: []cloudtrailtypes.Trail{
-					{TrailARN: &trailARN},
+					{TrailARN: &trailARN, HomeRegion: ptr("us-east-2")},
 				},
 			},
 			selectorsResp: &selectorsOutput{
@@ -524,8 +506,8 @@ func TestLoadWithOptions_CloudTrailAdvancedSelector(t *testing.T) {
 	if payload.CloudTrail == nil {
 		t.Fatal("CloudTrail is nil")
 	}
-	if !payload.CloudTrail.DeletionsLogged {
-		t.Error("DeletionsLogged should be true for advanced event selector matching S3")
+	if payload.CloudTrail.DeletionsTrail != trailARN {
+		t.Error("DeletionsTrail should be set for advanced event selector matching S3")
 	}
 }
 
@@ -599,7 +581,7 @@ func TestLoadWithOptions_ObjectVersionListErrorLeavesNil(t *testing.T) {
 	}
 }
 
-func TestLogsDeletions(t *testing.T) {
+func TestLogsEventsDeletions(t *testing.T) {
 	const bucket = "arn:aws:s3:::my-bucket/"
 	field := func(name string, fs cloudtrailtypes.AdvancedFieldSelector) cloudtrailtypes.AdvancedFieldSelector {
 		fs.Field = &name
@@ -678,8 +660,60 @@ func TestLogsDeletions(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := logsDeletions(&tt.selectors, "my-bucket"); got != tt.want {
+			if got := logsEvents(&tt.selectors, "my-bucket", deletionEvents); got != tt.want {
 				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLogsEventsByKind(t *testing.T) {
+	equals := func(name string, values ...string) cloudtrailtypes.AdvancedFieldSelector {
+		return cloudtrailtypes.AdvancedFieldSelector{Field: &name, Equals: values}
+	}
+	not := func(name string, values ...string) cloudtrailtypes.AdvancedFieldSelector {
+		return cloudtrailtypes.AdvancedFieldSelector{Field: &name, NotEquals: values}
+	}
+	advanced := func(fields ...cloudtrailtypes.AdvancedFieldSelector) selectorsOutput {
+		fields = append(fields, equals("resources.type", "AWS::S3::Object"))
+		return selectorsOutput{AdvancedEventSelectors: []cloudtrailtypes.AdvancedEventSelector{{FieldSelectors: fields}}}
+	}
+	classic := func(readWrite cloudtrailtypes.ReadWriteType) selectorsOutput {
+		return selectorsOutput{EventSelectors: []cloudtrailtypes.EventSelector{{
+			ReadWriteType: readWrite,
+			DataResources: []cloudtrailtypes.DataResource{{Type: ptr("AWS::S3::Object"), Values: []string{"arn:aws:s3:::my-bucket/"}}},
+		}}}
+	}
+
+	tests := []struct {
+		name                     string
+		selectors                selectorsOutput
+		deletions, writes, reads bool
+	}{
+		{"nothing", selectorsOutput{}, false, false, false},
+		{"classic, all", classic(cloudtrailtypes.ReadWriteTypeAll), true, true, true},
+		{"classic, not set", classic(""), true, true, true},
+		{"classic, write only", classic(cloudtrailtypes.ReadWriteTypeWriteOnly), true, true, false},
+		{"classic, read only", classic(cloudtrailtypes.ReadWriteTypeReadOnly), false, false, true},
+		{"advanced, all", advanced(), true, true, true},
+		{"advanced, write only", advanced(equals("readOnly", "false")), true, true, false},
+		{"advanced, read only", advanced(equals("readOnly", "true")), false, false, true},
+		{"advanced, deletions by name", advanced(equals("eventName", "DeleteObject", "DeleteObjects")), true, false, false},
+		{"advanced, single write and read", advanced(equals("eventName", "PutObject", "GetObject")), false, false, false},
+		{"advanced, all writes by name", advanced(equals("eventName", writeEvents.names...)), true, true, false},
+		{"advanced, all reads by name", advanced(equals("eventName", readEvents.names...)), false, false, true},
+		{"advanced, all but HeadObject", advanced(not("eventName", "HeadObject")), true, true, false},
+		{"advanced, all but PutObject", advanced(not("eventName", "PutObject")), true, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for kind, want := range map[string]struct {
+				events dataEvents
+				want   bool
+			}{"deletions": {deletionEvents, tt.deletions}, "writes": {writeEvents, tt.writes}, "reads": {readEvents, tt.reads}} {
+				if got := logsEvents(&tt.selectors, "my-bucket", want.events); got != want.want {
+					t.Errorf("%s: got %v, want %v", kind, got, want.want)
+				}
 			}
 		})
 	}

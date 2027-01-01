@@ -2,6 +2,7 @@ package data
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/gemaraproj/go-gemara"
 
@@ -137,6 +138,10 @@ func PublicAccessBlockEnabled(payloadData any) (result gemara.Result, message st
 		return gemara.Unknown, "Public access block configuration not available", confidence
 	}
 
+	if payload.PublicAccessBlock.NotConfigured {
+		return gemara.NeedsReview, "The bucket has no public access block of its own. The account's block may cover it, but the plugin does not read that one. Confirm that all settings of the account's block are on, or turn them on for the bucket", confidence
+	}
+
 	if payload.PublicAccessBlock.BlockPublicAcls == nil ||
 		payload.PublicAccessBlock.BlockPublicPolicy == nil ||
 		payload.PublicAccessBlock.IgnorePublicAcls == nil ||
@@ -144,17 +149,22 @@ func PublicAccessBlockEnabled(payloadData any) (result gemara.Result, message st
 		return gemara.Unknown, "Public access block settings are incomplete", confidence
 	}
 
-	if !*payload.PublicAccessBlock.BlockPublicAcls {
-		return gemara.Failed, "BlockPublicAcls is not enabled", confidence
+	var off []string
+	for _, setting := range []struct {
+		name string
+		on   bool
+	}{
+		{"BlockPublicAcls", *payload.PublicAccessBlock.BlockPublicAcls},
+		{"IgnorePublicAcls", *payload.PublicAccessBlock.IgnorePublicAcls},
+		{"BlockPublicPolicy", *payload.PublicAccessBlock.BlockPublicPolicy},
+		{"RestrictPublicBuckets", *payload.PublicAccessBlock.RestrictPublicBuckets},
+	} {
+		if !setting.on {
+			off = append(off, setting.name)
+		}
 	}
-	if !*payload.PublicAccessBlock.IgnorePublicAcls {
-		return gemara.Failed, "IgnorePublicAcls is not enabled", confidence
-	}
-	if !*payload.PublicAccessBlock.BlockPublicPolicy {
-		return gemara.Failed, "BlockPublicPolicy is not enabled", confidence
-	}
-	if !*payload.PublicAccessBlock.RestrictPublicBuckets {
-		return gemara.Failed, "RestrictPublicBuckets is not enabled", confidence
+	if len(off) > 0 {
+		return gemara.NeedsReview, "The bucket's public access block does not turn on " + strings.Join(off, ", ") + ". The account's block may, but the plugin does not read that one. Confirm that all settings of the account's block are on, or turn them on for the bucket", confidence
 	}
 
 	return gemara.Passed, "All public access block settings are enabled, enforcing uniform bucket-level access", confidence
@@ -386,19 +396,6 @@ func VersionsRetainedOnDeletion(payloadData any) (result gemara.Result, message 
 
 // --- CN07: MFA Delete ---
 
-// MfaDeleteSupported verifies that MFA Delete is available as a configuration option.
-func MfaDeleteSupported(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
-	_, message = reusable_steps.VerifyPayload(payloadData)
-	if message != "" {
-		return gemara.Unknown, message, confidence
-	}
-
-	// AWS S3 supports MFA Delete as a configuration option on versioned buckets.
-	// However, it can only be enabled by the root account user via the AWS CLI.
-	// It cannot be managed through Terraform or standard IAM users.
-	return gemara.Passed, "AWS S3 supports MFA Delete as a configuration option for versioned buckets. Note: MFA Delete can only be enabled by the root account holder via the AWS CLI", confidence
-}
-
 // MfaDeleteEnforced verifies that MFA Delete is enabled and enforced on the bucket.
 func MfaDeleteEnforced(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
 	payload, message := reusable_steps.VerifyPayload(payloadData)
@@ -410,11 +407,8 @@ func MfaDeleteEnforced(payloadData any) (result gemara.Result, message string, c
 		return gemara.Unknown, "Versioning data not available", confidence
 	}
 
-	if payload.Versioning.MFADelete == nil {
-		return gemara.Unknown, "MFA Delete status not available", confidence
-	}
-
-	if *payload.Versioning.MFADelete != "Enabled" {
+	// S3 leaves the status out for a bucket that never had MFA Delete.
+	if !isEnabled(payload.Versioning.MFADelete) {
 		return gemara.Failed, "MFA Delete is not enabled on the bucket. MFA Delete can only be enabled by the root account holder via the AWS CLI", confidence
 	}
 
@@ -428,9 +422,12 @@ func MfaDeletionLogged(payloadData any) (result gemara.Result, message string, c
 		return gemara.Unknown, message, confidence
 	}
 
-	// Check if CloudTrail data events cover all deletions in this bucket
-	if payload.CloudTrail == nil || !payload.CloudTrail.DeletionsLogged {
-		return gemara.Failed, "No CloudTrail trail logs data events for every object deletion in this bucket, so deletion attempts can go unlogged", confidence
+	if payload.CloudTrail == nil || payload.CloudTrail.DeletionsTrail == "" && payload.CloudTrail.Incomplete {
+		return gemara.NeedsReview, "The plugin could not read all CloudTrail trails. Confirm that a running trail logs data events for every object deletion in this bucket", confidence
+	}
+
+	if payload.CloudTrail.DeletionsTrail == "" {
+		return gemara.Failed, "No running CloudTrail trail logs data events for every object deletion in this bucket, so deletion attempts can go unlogged", confidence
 	}
 
 	// CloudTrail logs include all S3 API calls including DeleteObject
@@ -438,22 +435,195 @@ func MfaDeletionLogged(payloadData any) (result gemara.Result, message string, c
 	return gemara.Passed, "CloudTrail data events are configured, which logs all deletion attempts including authentication details and MFA validation status", confidence
 }
 
-// --- CN02 Additional: Bucket Policy SSL ---
+// --- CN08: Presigned URLs ---
 
-// BucketPolicyEnforcesSSL verifies that the bucket policy denies unencrypted transport.
-func BucketPolicyEnforcesSSL(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+// PresignedUrlExpiryReview covers the lifetime of presigned URLs.
+func PresignedUrlExpiryReview(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	return manualReview(payloadData, "Whoever signs a URL chooses its lifetime, up to 7 days. Confirm that the bucket policy denies requests with an s3:signatureAge above the organization's maximum")
+}
+
+// PresignedUrlScopeReview covers which resource a presigned URL names.
+func PresignedUrlScopeReview(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	return manualReview(payloadData, "A presigned URL works only for the request it was signed for, which can name an object or the bucket itself, and a presigned POST can allow every key with a prefix. Confirm that the code that signs URLs names single objects")
+}
+
+// PresignedUrlGenerationLogged covers the log entries for signing.
+func PresignedUrlGenerationLogged(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	return manualReview(payloadData, "URLs are signed on the client, so AWS can log the use of a presigned URL but not its creation. Confirm that the application that signs URLs logs each one")
+}
+
+// PresignedUrlGenerationRestricted covers who may sign URLs.
+func PresignedUrlGenerationRestricted(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	return manualReview(payloadData, "IAM has no permission for signing URLs: whoever can make a request can also presign it. Confirm that the bucket policy denies requests with s3:authType set to REST-QUERY-STRING for all but the identities approved to sign URLs")
+}
+
+// PresignedUrlSingleMethod reports that the signature covers one HTTP method.
+func PresignedUrlSingleMethod(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	if _, message := reusable_steps.VerifyPayload(payloadData); message != "" {
+		return gemara.Unknown, message, confidence
+	}
+	return gemara.Passed, "A presigned URL is signed for one HTTP method, and S3 rejects requests that use another one", gemara.High
+}
+
+// --- CN09: Public Access Block ---
+
+// PublicAccessBlocked verifies that the bucket's public access block is fully
+// on. S3 then refuses requests that would grant public access.
+func PublicAccessBlocked(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
 	payload, message := reusable_steps.VerifyPayload(payloadData)
 	if message != "" {
 		return gemara.Unknown, message, confidence
 	}
-
-	if payload.BucketPolicy == nil {
-		return gemara.Unknown, "Bucket policy data not available", confidence
+	if payload.PublicAccessBlock == nil {
+		return gemara.NeedsReview, "The plugin could not read the bucket's public access block. Confirm that all of its settings are on", confidence
 	}
-
-	if !payload.BucketPolicy.HasSSLOnlyPolicy {
-		return gemara.Failed, "Bucket policy does not enforce SSL-only transport", confidence
+	result, message, confidence = PublicAccessBlockEnabled(payloadData)
+	if result != gemara.Passed {
+		return result, message, confidence
 	}
+	return result, "All settings of the bucket's public access block are on, so S3 refuses policies and ACLs that grant public access and ignores existing ones", gemara.High
+}
 
-	return gemara.Passed, "Bucket policy enforces SSL-only transport, denying unencrypted requests", confidence
+// PublicAccessBlockChangeReview covers the approval needed to turn the public
+// access block off.
+func PublicAccessBlockChangeReview(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	return manualReview(payloadData, "Anyone with the s3:PutBucketPublicAccessBlock permission can turn the bucket's public access block off. Confirm that only approved identities have it, and that such a change needs approval")
+}
+
+// PublicAccessBlockGuardrailReview covers a guardrail that keeps the public
+// access block on.
+func PublicAccessBlockGuardrailReview(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	return manualReview(payloadData, "The plugin does not read AWS Organizations or the account's public access block. Confirm that an S3 policy or service control policy keeps public access blocked, whatever the bucket's own setting")
+}
+
+// --- CN10: Storage Class Transitions ---
+
+// TransitionClassesReview lists the classes that lifecycle rules move objects
+// to, for comparison with the organization's approved list.
+func TransitionClassesReview(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	payload, message := reusable_steps.VerifyPayload(payloadData)
+	if message != "" {
+		return gemara.Unknown, message, confidence
+	}
+	if payload.Lifecycle == nil {
+		return gemara.NeedsReview, "The plugin could not read the lifecycle rules. Confirm that they move objects only to approved storage classes", confidence
+	}
+	if len(payload.Lifecycle.TransitionClasses) == 0 {
+		return gemara.NotApplicable, "No enabled lifecycle rule changes the storage class of objects", gemara.High
+	}
+	return gemara.NeedsReview, "Lifecycle rules move objects to these storage classes: " + strings.Join(payload.Lifecycle.TransitionClasses, ", ") + ". Confirm that the organization approves them", confidence
+}
+
+// ManualClassChangeReview covers approval for changing an object's class.
+func ManualClassChangeReview(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	return manualReview(payloadData, "S3 has no separate permission for changing an object's storage class: whoever can overwrite an object can also change its class. Confirm that a policy limits this with the s3:x-amz-storage-class condition key, and that a move to a lower class needs approval")
+}
+
+// ClassTransitionsLogged covers the log entries for class changes. CloudTrail
+// leaves out what lifecycle rules do, and only server access logs record it.
+func ClassTransitionsLogged(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	payload, _ := reusable_steps.VerifyPayload(payloadData)
+	message = "A manual change of storage class is an object change, which CloudTrail logs only as a data event. Confirm that CCC.Core.CN04.AR02 passes"
+	if payload.Lifecycle == nil || len(payload.Lifecycle.TransitionClasses) > 0 {
+		message += ". CloudTrail leaves out the changes that lifecycle rules make, so confirm that server access logs record those. " + accessLogState(payload)
+	}
+	return manualReview(payloadData, message)
+}
+
+// --- CN11: Noncurrent Version Expiry ---
+
+// NoncurrentVersionsExpire verifies that a lifecycle rule deletes noncurrent
+// versions after a set time.
+func NoncurrentVersionsExpire(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	payload, message := reusable_steps.VerifyPayload(payloadData)
+	if message != "" {
+		return gemara.Unknown, message, confidence
+	}
+	if payload.Lifecycle == nil || payload.Versioning == nil {
+		return gemara.NeedsReview, "The plugin could not read the lifecycle rules or the versioning settings. Confirm that a rule deletes noncurrent versions once the organization's retention period has passed", confidence
+	}
+	if payload.Versioning.Status == nil {
+		return gemara.NotApplicable, "The bucket never had versioning, so it has no noncurrent versions", gemara.High
+	}
+	if days := payload.Lifecycle.NoncurrentExpiryDays; days > 0 {
+		return gemara.Passed, fmt.Sprintf("A lifecycle rule deletes every noncurrent version %d day(s) after it became noncurrent", days), gemara.High
+	}
+	if rules := payload.Lifecycle.OtherNoncurrentExpiryRules; rules > 0 {
+		return gemara.NeedsReview, fmt.Sprintf("%d lifecycle rule(s) delete noncurrent versions, but each leaves some out. Confirm that every noncurrent version is deleted once the organization's retention period has passed", rules), confidence
+	}
+	return gemara.Failed, "The bucket has or had versioning, but no lifecycle rule deletes noncurrent versions, so they are kept forever", gemara.High
+}
+
+// --- CN12: CORS Origins ---
+
+// matchesEveryHost reports whether the wildcard in an allowed origin stands for
+// the whole host, as in *, http* and https://*:8443. S3 allows one wildcard
+// anywhere in an origin.
+func matchesEveryHost(origin string) bool {
+	before, after, found := strings.Cut(strings.ToLower(origin), "*")
+	if !found || !strings.HasPrefix("http://", before) && !strings.HasPrefix("https://", before) {
+		return false
+	}
+	port, hasPort := strings.CutPrefix(after, ":")
+	return after == "" || hasPort && strings.Trim(port, "0123456789") == ""
+}
+
+// CorsWildcardOriginAbsent verifies that no CORS rule allows every origin.
+func CorsWildcardOriginAbsent(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	payload, message := reusable_steps.VerifyPayload(payloadData)
+	if message != "" {
+		return gemara.Unknown, message, confidence
+	}
+	if payload.CORS == nil {
+		return gemara.NeedsReview, "The plugin could not read the CORS rules. Confirm that none allow every origin", confidence
+	}
+	if len(payload.CORS.AllowedOrigins) == 0 {
+		return gemara.NotApplicable, "The bucket has no CORS rules that allow an origin", gemara.High
+	}
+	var wildcards []string
+	for _, origin := range payload.CORS.AllowedOrigins {
+		if matchesEveryHost(origin) {
+			return gemara.Failed, "A CORS rule on the bucket allows every origin (" + origin + ")", gemara.High
+		}
+		if strings.Contains(origin, "*") {
+			wildcards = append(wildcards, origin)
+		}
+	}
+	if len(wildcards) > 0 {
+		return gemara.NeedsReview, "CORS rules on the bucket allow origins with a wildcard: " + strings.Join(wildcards, ", ") + ". The wildcard can match more than subdomains, as in *example.com. Confirm that only approved origins match", confidence
+	}
+	return gemara.Passed, "No CORS rule on the bucket allows every origin. Allowed: " + strings.Join(payload.CORS.AllowedOrigins, ", "), gemara.High
+}
+
+// CorsOriginsReview lists the allowed origins, for comparison with the
+// organization's allowlist.
+func CorsOriginsReview(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	result, message, confidence = CorsWildcardOriginAbsent(payloadData)
+	if result != gemara.Passed {
+		return result, message, confidence
+	}
+	return gemara.NeedsReview, message + ". Confirm that they are on the organization's allowlist", gemara.Undetermined
+}
+
+// --- CN13: Retention Lock Period ---
+
+// RetentionLockPeriodReview reports the default retention period, for
+// comparison with the organization's maximum.
+func RetentionLockPeriodReview(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	payload, message := reusable_steps.VerifyPayload(payloadData)
+	if message != "" {
+		return gemara.Unknown, message, confidence
+	}
+	if payload.ObjectLock != nil && payload.ObjectLock.Enabled != nil && !*payload.ObjectLock.Enabled {
+		return gemara.NotApplicable, "Object Lock is not enabled, so nothing in the bucket can be locked", gemara.High
+	}
+	return gemara.NeedsReview, "The bucket has " + objectLockState(payload) + ". Objects can also have a retention of their own, which the plugin does not read. Confirm that no COMPLIANCE retention is longer than the organization's maximum", confidence
+}
+
+// --- CN14: Organization-Owned Buckets ---
+
+// BucketOwnerReview covers requests from inside the trust perimeter to buckets
+// of other organizations.
+func BucketOwnerReview(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
+	return manualReview(payloadData, "This is about requests from the organization's networks and identities to other buckets, which this bucket's settings do not show. Confirm that VPC endpoint policies or service control policies keep them to approved accounts, for example with an aws:ResourceOrgID condition")
 }

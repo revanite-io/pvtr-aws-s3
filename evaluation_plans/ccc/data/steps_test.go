@@ -228,7 +228,7 @@ func TestPublicAccessBlockEnabled(t *testing.T) {
 			wantResult: gemara.Passed,
 		},
 		{
-			name: "BlockPublicAcls disabled returns Failed",
+			name: "BlockPublicAcls disabled returns NeedsReview",
 			payload: d.Payload{
 				PublicAccessBlock: &d.PublicAccessBlockData{
 					BlockPublicAcls:       ptr(false),
@@ -237,10 +237,10 @@ func TestPublicAccessBlockEnabled(t *testing.T) {
 					RestrictPublicBuckets: ptr(true),
 				},
 			},
-			wantResult: gemara.Failed,
+			wantResult: gemara.NeedsReview,
 		},
 		{
-			name: "IgnorePublicAcls disabled returns Failed",
+			name: "IgnorePublicAcls disabled returns NeedsReview",
 			payload: d.Payload{
 				PublicAccessBlock: &d.PublicAccessBlockData{
 					BlockPublicAcls:       ptr(true),
@@ -249,7 +249,20 @@ func TestPublicAccessBlockEnabled(t *testing.T) {
 					RestrictPublicBuckets: ptr(true),
 				},
 			},
-			wantResult: gemara.Failed,
+			wantResult: gemara.NeedsReview,
+		},
+		{
+			name: "no configuration on the bucket returns NeedsReview",
+			payload: d.Payload{
+				PublicAccessBlock: &d.PublicAccessBlockData{
+					NotConfigured:         true,
+					BlockPublicAcls:       ptr(false),
+					BlockPublicPolicy:     ptr(false),
+					IgnorePublicAcls:      ptr(false),
+					RestrictPublicBuckets: ptr(false),
+				},
+			},
+			wantResult: gemara.NeedsReview,
 		},
 		{
 			name:       "nil PublicAccessBlock returns Unknown",
@@ -561,35 +574,6 @@ func TestNewVersionOnModification(t *testing.T) {
 	}
 }
 
-// --- MfaDeleteSupported ---
-
-func TestMfaDeleteSupported(t *testing.T) {
-	tests := []struct {
-		name       string
-		payload    any
-		wantResult gemara.Result
-	}{
-		{
-			name:       "valid payload returns Passed",
-			payload:    d.Payload{},
-			wantResult: gemara.Passed,
-		},
-		{
-			name:       "wrong type returns Unknown",
-			payload:    "not a payload",
-			wantResult: gemara.Unknown,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, _, _ := MfaDeleteSupported(tt.payload)
-			if result != tt.wantResult {
-				t.Errorf("got %v, want %v", result, tt.wantResult)
-			}
-		})
-	}
-}
-
 // --- MfaDeleteEnforced ---
 
 func TestMfaDeleteEnforced(t *testing.T) {
@@ -610,6 +594,11 @@ func TestMfaDeleteEnforced(t *testing.T) {
 			payload: d.Payload{
 				Versioning: &d.VersioningData{MFADelete: ptr("Disabled")},
 			},
+			wantResult: gemara.Failed,
+		},
+		{
+			name:       "MFA Delete never configured returns Failed",
+			payload:    d.Payload{Versioning: &d.VersioningData{}},
 			wantResult: gemara.Failed,
 		},
 		{
@@ -639,64 +628,31 @@ func TestMfaDeletionLogged(t *testing.T) {
 		{
 			name: "CloudTrail data events enabled returns Passed",
 			payload: d.Payload{
-				CloudTrail: &d.CloudTrailData{DeletionsLogged: true},
+				CloudTrail: &d.CloudTrailData{DeletionsTrail: "arn:d", Incomplete: true},
 			},
 			wantResult: gemara.Passed,
 		},
 		{
 			name: "CloudTrail not configured returns Failed",
 			payload: d.Payload{
-				CloudTrail: &d.CloudTrailData{DeletionsLogged: false},
+				CloudTrail: &d.CloudTrailData{ReadsTrail: "arn:r"},
 			},
 			wantResult: gemara.Failed,
 		},
 		{
-			name:       "nil CloudTrail returns Failed",
+			name:       "nil CloudTrail returns NeedsReview",
 			payload:    d.Payload{},
-			wantResult: gemara.Failed,
+			wantResult: gemara.NeedsReview,
+		},
+		{
+			name:       "unreadable trail returns NeedsReview",
+			payload:    d.Payload{CloudTrail: &d.CloudTrailData{Incomplete: true}},
+			wantResult: gemara.NeedsReview,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result, _, _ := MfaDeletionLogged(tt.payload)
-			if result != tt.wantResult {
-				t.Errorf("got %v, want %v", result, tt.wantResult)
-			}
-		})
-	}
-}
-
-// --- BucketPolicyEnforcesSSL ---
-
-func TestBucketPolicyEnforcesSSL(t *testing.T) {
-	tests := []struct {
-		name       string
-		payload    any
-		wantResult gemara.Result
-	}{
-		{
-			name: "SSL policy present returns Passed",
-			payload: d.Payload{
-				BucketPolicy: &d.BucketPolicyData{HasSSLOnlyPolicy: true},
-			},
-			wantResult: gemara.Passed,
-		},
-		{
-			name: "no SSL policy returns Failed",
-			payload: d.Payload{
-				BucketPolicy: &d.BucketPolicyData{HasSSLOnlyPolicy: false},
-			},
-			wantResult: gemara.Failed,
-		},
-		{
-			name:       "nil BucketPolicy returns Unknown",
-			payload:    d.Payload{},
-			wantResult: gemara.Unknown,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, _, _ := BucketPolicyEnforcesSSL(tt.payload)
 			if result != tt.wantResult {
 				t.Errorf("got %v, want %v", result, tt.wantResult)
 			}
